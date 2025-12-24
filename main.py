@@ -5,7 +5,7 @@ import gzip
 import traceback
 from datetime import datetime
 from ingestion import bq_push
-from utils import get_max_date_created_from_bq, download_with_md5
+from utils import get_max_date_created_from_bq, download_with_md5, get_bq_shard_table
 import os
 from dotenv import load_dotenv
 
@@ -87,7 +87,7 @@ def fetch_index_cal(
             return None, "No data available for download.", None
 
         # Step 3: GET MAX dateCreated FROM BIGQUERY
-        max_date_created_bq, column_exists = get_max_date_created_from_bq(table_name, credential)
+        max_date_created_bq, max_ts_hour_bq = get_max_date_created_from_bq(table_name, credential)
 
         # Step 4: FILTER FILES BASED ON dateCreated AND STATUS
         print("[Index CAL Reporting] Filtering files...")
@@ -103,13 +103,20 @@ def fetch_index_cal(
             return None, "No files with 'downloaded' status available.", None
         
         # Decide filtering strategy based on whether dateCreated column exists
-        if column_exists and max_date_created_bq:
+        if max_date_created_bq and max_ts_hour_bq:
             # NEW LOGIC: Incremental loading based on dateCreated
             print(f"[Index CAL Reporting] Using incremental logic - filtering files with dateCreated > {max_date_created_bq}")
             new_files = []
             for download in downloaded_files:
                 file_date_created = datetime.fromisoformat(download['dateCreated'].replace('Z', '+00:00'))
-                if file_date_created > max_date_created_bq:
+                file_hour = datetime.fromisoformat(download["hour"].replace("Z", "+00:00"))  # already HH:00
+                if (
+                    file_date_created > max_date_created_bq
+                    or (
+                        file_date_created == max_date_created_bq
+                        and file_hour > max_ts_hour_bq
+                    )
+                ):
                     new_files.append(download)
             
             downloaded_files = new_files
@@ -124,7 +131,7 @@ def fetch_index_cal(
         else:
             # OLD LOGIC: Take latest 2 files with 'downloaded' status
             print("[Index CAL Reporting] Using old logic - taking latest 2 files with 'downloaded' status")
-            print(f"[Index CAL Reporting] Reason: {'Table/column does not exist' if not column_exists else 'No existing data in table'}")
+            print(f"[Index CAL Reporting] Reason: {'Table/column does not exist' if not (max_date_created_bq and max_ts_hour_bq) else 'No existing data in table'}")
             
             # Sort by hour in descending order (most recent first)
             downloaded_files.sort(key=lambda x: x['hour'], reverse=True)
@@ -136,19 +143,18 @@ def fetch_index_cal(
             # For old logic, reverse the list so we process oldest of the 2 files first
             downloaded_files.reverse()
 
-        # Check if call_count is valid
-        if call_count > len(downloaded_files):
-            print(f"[Index CAL Reporting] call_count {call_count} exceeds available files {len(downloaded_files)}")
-            return None, f"Only {len(downloaded_files)} new file(s) available.", None
-
         # Select exactly ONE file per call
-        selected_file = downloaded_files[call_count - 1]
+        selected_file = downloaded_files[0]
         download = selected_file
 
         download_url = download['downloadURL']
         md5sum_expected = download['md5sum']
         hour = download.get('hour', 'unknown')
         date_created = download.get('dateCreated')
+
+        shard_table = get_bq_shard_table(table_name, hour)
+
+        print(f"[Index CAL] Shard table resolved: {shard_table}")
                 
         print(f"[Index CAL Reporting] Processing file: hour={hour}, dateCreated={date_created}")
 
@@ -202,7 +208,8 @@ def fetch_index_cal(
             'hour': hour,
             'dateCreated': date_created,
             'fileSize': download.get('fileSize'),
-            'total_new_files': len(downloaded_files)
+            'total_new_files': len(downloaded_files),
+            'shard_table': shard_table
         }
 
         return chunk_generator(buffer, date_created), "success", file_metadata
@@ -268,7 +275,7 @@ def process_index_cal_to_bq(
         try:
             for chunk in chunk_gen:
                 chunk_number += 1
-                message, val_count, size = bq_push(df=chunk)
+                message, val_count, size = bq_push(df=chunk, table_name=metadata["shard_table"])
                 file_rows_pushed += val_count
                 
         except Exception as e:

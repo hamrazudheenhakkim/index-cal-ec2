@@ -153,18 +153,9 @@ class BigQueryManager:
             print(f"[appending_without_dedup] Error: {status_text}")
             return status_text, 0, 0
         
-def get_max_date_created_from_bq(table_name: str, credential: str) -> tuple:
+def get_max_date_created_from_bq(table_prefix: str, credential: str) -> tuple:
     """
-    Query BigQuery to get the maximum dateCreated value from the specified table.
-    
-    Args:
-        table_name: Full table name in format "project.dataset.table"
-        credential: Path to service account JSON file
-    
-    Returns:
-        Tuple of (max_date_created, column_exists)
-        - max_date_created: datetime object of max dateCreated, or None
-        - column_exists: True if dateCreated column exists, False otherwise
+    Get max dateCreated across all sharded tables.
     """
     try:
         credentials = service_account.Credentials.from_service_account_file(
@@ -172,53 +163,26 @@ def get_max_date_created_from_bq(table_name: str, credential: str) -> tuple:
             scopes=["https://www.googleapis.com/auth/cloud-platform"]
         )
         client = bigquery.Client(credentials=credentials, project=credentials.project_id)
-        
-        # First check if table exists and if dateCreated column exists
-        try:
-            table = client.get_table(table_name)
-            column_names = [field.name for field in table.schema]
-            
-            if 'dateCreated' not in column_names:
-                print(f"[get_max_date_created] dateCreated column does not exist in {table_name}")
-                print("[get_max_date_created] Will use old logic (latest 2 files)")
-                client.close()
-                return None, False
-                
-        except NotFound:
-            print(f"[get_max_date_created] Table {table_name} not found")
-            print("[get_max_date_created] Will use old logic (latest 2 files)")
-            client.close()
-            return None, False
-        
-        # Construct the query
+
+        project, dataset, base_table = table_prefix.split(".")
+
         query = f"""
-        SELECT MAX(dateCreated) as max_date_created
-        FROM `{table_name}`
+        SELECT
+        MAX(dateCreated) AS max_date_created,
+        MAX(TIMESTAMP_TRUNC(timestamp, HOUR)) AS max_timestamp_hour
+        FROM `{project}.{dataset}.{base_table}_*`
         """
-        
-        print(f"[get_max_date_created] Querying max dateCreated from {table_name}")
-        
-        query_job = client.query(query)
-        result = query_job.result()
-        
-        row = next(result, None)
-        
-        if row and row['max_date_created']:
-            max_date = row['max_date_created']
-            print(f"[get_max_date_created] Found max dateCreated: {max_date}")
-            client.close()
-            return max_date, True
-        else:
-            print("[get_max_date_created] Table is empty or no dateCreated values")
-            print("[get_max_date_created] Will use old logic (latest 2 files)")
-            client.close()
-            return None, False
-            
+
+        row = next(client.query(query).result(), None)
+        client.close()
+
+        if row and row["max_date_created"]:
+            return row["max_date_created"], row["max_timestamp_hour"]
+
+        return None, None
+
     except Exception as e:
-        print(f"[get_max_date_created] Error querying BigQuery: {str(e)}")
-        print("[get_max_date_created] Will use old logic (latest 2 files)")
-        if 'client' in locals():
-            client.close()
+        print(f"[get_max_date_created] Error: {e}")
         return None, False
     
 def download_with_md5(url, headers, expected_md5, hour):
@@ -254,3 +218,12 @@ def download_with_md5(url, headers, expected_md5, hour):
             print(f"[Index CAL] Download failed (attempt {attempt}): {e}")
             if attempt == 3:
                 raise
+
+def get_bq_shard_table(base_table: str, hour_str: str) -> str:
+    """
+    base_table: project.dataset.index_exchange_raw_client_audit_log
+    hour_str: ISO string like '2025-12-24T09:00:00Z'
+    """
+    hour_dt = datetime.fromisoformat(hour_str.replace("Z", "+00:00"))
+    shard_suffix = hour_dt.strftime("%Y%m%d")
+    return f"{base_table}_{shard_suffix}"

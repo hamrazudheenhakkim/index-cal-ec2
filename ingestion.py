@@ -4,7 +4,6 @@ from google.oauth2 import service_account
 from google.cloud import bigquery
 
 ovl_col = "timestamp"
-table_name = "project_id.dataset.tablename"
 table_type = "Regular"
 
 dimensions = {
@@ -75,7 +74,7 @@ mappings = [
 ]
 credential="./service_account.json"
 
-def bq_push(df):
+def bq_push(df, table_name):
     renamed_column={}
     if metrics:
         renamed_column.update(metrics)
