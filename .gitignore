@@ -1,4 +1,5 @@
 env/
 .env
 service_account.json
+service_account2.json
 __pycache__/

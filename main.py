@@ -3,9 +3,8 @@ import pandas as pd
 import requests
 import gzip
 import traceback
-from datetime import datetime
 from ingestion import bq_push
-from utils import get_max_date_created_from_bq, download_with_md5, get_bq_shard_table
+from utils import download_with_md5, get_bq_shard_table
 import os
 from dotenv import load_dotenv
 
@@ -86,62 +85,20 @@ def fetch_index_cal(
             print("[Index CAL Reporting] No downloads available")
             return None, "No data available for download.", None
 
-        # Step 3: GET MAX dateCreated FROM BIGQUERY
-        max_date_created_bq, max_ts_hour_bq = get_max_date_created_from_bq(table_name, credential)
+        # Step 3: FILTER FILES BY downloadStatus == "new" OR "updated"
+        print("[Index CAL Reporting] Filtering files by downloadStatus...")
 
-        # Step 4: FILTER FILES BASED ON dateCreated AND STATUS
-        print("[Index CAL Reporting] Filtering files...")
-        
-        # Filter files with status 'downloaded' and sort by hour (most recent first)
         downloaded_files = [
-            download for download in downloads['availableDownloads'] 
-            if download['downloadStatus'] == 'downloaded'
+            d for d in downloads['availableDownloads']
+            if d.get('downloadStatus') in ('new', 'updated')
         ]
-        
+
         if not downloaded_files:
-            print("[Index CAL Reporting] No files with 'downloaded' status found")
-            return None, "No files with 'downloaded' status available.", None
-        
-        # Decide filtering strategy based on whether dateCreated column exists
-        if max_date_created_bq and max_ts_hour_bq:
-            # NEW LOGIC: Incremental loading based on dateCreated
-            print(f"[Index CAL Reporting] Using incremental logic - filtering files with dateCreated > {max_date_created_bq}")
-            new_files = []
-            for download in downloaded_files:
-                file_date_created = datetime.fromisoformat(download['dateCreated'].replace('Z', '+00:00'))
-                file_hour = datetime.fromisoformat(download["hour"].replace("Z", "+00:00"))  # already HH:00
-                if (
-                    file_date_created > max_date_created_bq
-                    or (
-                        file_date_created == max_date_created_bq
-                        and file_hour > max_ts_hour_bq
-                    )
-                ):
-                    new_files.append(download)
-            
-            downloaded_files = new_files
-            print(f"[Index CAL Reporting] Found {len(downloaded_files)} new files after incremental filtering")
-            
-            if not downloaded_files:
-                print("[Index CAL Reporting] No new files to process")
-                return None, "No new files to process. All files already ingested.", None
-            
-            # Sort by dateCreated (oldest first for incremental loading)
-            downloaded_files.sort(key=lambda x: x['dateCreated'])
-        else:
-            # OLD LOGIC: Take latest 2 files with 'downloaded' status
-            print("[Index CAL Reporting] Using old logic - taking latest 2 files with 'downloaded' status")
-            print(f"[Index CAL Reporting] Reason: {'Table/column does not exist' if not (max_date_created_bq and max_ts_hour_bq) else 'No existing data in table'}")
-            
-            # Sort by hour in descending order (most recent first)
-            downloaded_files.sort(key=lambda x: x['hour'], reverse=True)
-            
-            # Take only the latest 2 files
-            downloaded_files = downloaded_files[:2]
-            print(f"[Index CAL Reporting] Selected {len(downloaded_files)} files using old logic")
-            
-            # For old logic, reverse the list so we process oldest of the 2 files first
-            downloaded_files.reverse()
+            print("[Index CAL Reporting] No files with 'new' or 'updated' status found")
+            return None, "No files with 'new' or 'updated' status available.", None
+
+        # Sort by hour oldest-first so files are processed in order
+        downloaded_files.sort(key=lambda x: x['hour'])
 
         # Select exactly ONE file per call
         selected_file = downloaded_files[0]
